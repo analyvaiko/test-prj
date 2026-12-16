@@ -1,0 +1,314 @@
+openapi: 3.1.0
+info:
+  title: Task Tracking API
+  version: 0.1.0
+  description: >
+    HTTP API for the task tracking feature. All list-changing requests carry
+    If-Match with the current list version (FR-018). Ordering and dependency
+    rules are enforced by the server; see data-model.md for the rules.
+servers:
+  - url: http://localhost:3000/api
+security:
+  - sessionCookie: []
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: session
+
+  parameters:
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: The list_version the client last saw (FR-018).
+      schema:
+        type: integer
+        minimum: 0
+    TaskId:
+      name: taskId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    Status:
+      type: string
+      enum: [ToDo, InProgress, Blocked, Done, Cancelled]
+
+    Task:
+      type: object
+      required: [id, subject, status, notes, position]
+      properties:
+        id: { type: string, format: uuid }
+        subject: { type: string, minLength: 1, maxLength: 200 }
+        status: { $ref: '#/components/schemas/Status' }
+        notes: { type: [string, "null"], maxLength: 10000 }
+        position:
+          type: [integer, "null"]
+          description: 0-based rank among active tasks; null when inactive.
+          minimum: 0
+
+    TaskList:
+      type: object
+      required: [version, active, inactive, dependencies]
+      properties:
+        version: { type: integer, minimum: 0 }
+        active:
+          type: array
+          description: Active tasks ordered by position (left panel).
+          items: { $ref: '#/components/schemas/Task' }
+        inactive:
+          type: array
+          description: Done and Cancelled tasks (right panel).
+          items: { $ref: '#/components/schemas/Task' }
+        dependencies:
+          type: array
+          items: { $ref: '#/components/schemas/Dependency' }
+
+    Dependency:
+      type: object
+      required: [id, predecessorId, followerId]
+      properties:
+        id: { type: string, format: uuid }
+        predecessorId: { type: string, format: uuid }
+        followerId: { type: string, format: uuid }
+
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - SUBJECT_REQUIRED
+            - SELF_LINK
+            - DUPLICATE_LINK
+            - DEPENDENCY_CYCLE
+            - ORDER_CONTRADICTS
+            - PREDECESSOR_ACTIVE
+            - TASK_HAS_LINKS
+            - TASK_INACTIVE
+            - STALE_VIEW
+            - NOT_FOUND
+            - UNAUTHENTICATED
+            - RATE_LIMITED
+            - INVALID_REQUEST
+            - INTERNAL_ERROR
+        message: { type: string }
+        details:
+          description: Context for the code; e.g. active predecessor names, or the current TaskList on STALE_VIEW.
+          type: object
+
+paths:
+  /session:
+    post:
+      summary: Sign in
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, minLength: 1 }
+      responses:
+        '204': { description: Signed in; session cookie set }
+        '401': { description: Invalid credentials }
+      security: []
+    delete:
+      summary: Sign out
+      responses:
+        '204': { description: Session ended }
+
+  /tasks:
+    get:
+      summary: Get the full list (both panels) and the current version
+      responses:
+        '200':
+          description: Current list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskList' }
+    post:
+      summary: Create a task (status ToDo, bottom of active ranking)
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subject]
+              properties:
+                subject: { type: string, maxLength: 200 }
+                notes: { type: string, maxLength: 10000 }
+      responses:
+        '201':
+          description: Created; returns the new list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskList' }
+        '409':
+          description: STALE_VIEW
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: SUBJECT_REQUIRED
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /tasks/{taskId}:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    patch:
+      summary: >
+        Update subject, notes or status. Status changes move tasks between
+        panels (FR-007). A status change is a list change and requires If-Match;
+        a notes-only edit does not change the version.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                subject: { type: string, maxLength: 200 }
+                notes: { type: [string, "null"], maxLength: 10000 }
+                status: { $ref: '#/components/schemas/Status' }
+      responses:
+        '200':
+          description: Updated; returns the new list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskList' }
+        '404': { description: NOT_FOUND }
+        '409':
+          description: STALE_VIEW
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: SUBJECT_REQUIRED or PREDECESSOR_ACTIVE (Done with an active predecessor, FR-021)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      summary: Delete a task (FR-019). Refused while the task has links.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Deleted; returns the new list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskList' }
+        '404': { description: NOT_FOUND }
+        '409':
+          description: TASK_HAS_LINKS or STALE_VIEW
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /tasks/{taskId}/move:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      summary: >
+        Move an active task to a target position. The server clamps the target
+        to the nearest position allowed by active predecessors and followers
+        (FR-012, FR-013, FR-022). Used by mouse drag and keyboard moves alike.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetPosition]
+              properties:
+                targetPosition: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: Moved; returns the new list (the task may be at a clamped position)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskList' }
+        '404': { description: NOT_FOUND }
+        '409':
+          description: STALE_VIEW
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: Task is inactive (no position to move)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /dependencies:
+    post:
+      summary: Create a predecessor/follower link (FR-011, FR-014, FR-015)
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [predecessorId, followerId]
+              properties:
+                predecessorId: { type: string, format: uuid }
+                followerId: { type: string, format: uuid }
+      responses:
+        '201':
+          description: Link created; returns the new list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskList' }
+        '404': { description: NOT_FOUND }
+        '409':
+          description: DUPLICATE_LINK or STALE_VIEW
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: SELF_LINK, DEPENDENCY_CYCLE or ORDER_CONTRADICTS
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /dependencies/{dependencyId}:
+    delete:
+      summary: Remove a link (R6). No ranking change.
+      parameters:
+        - name: dependencyId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Link removed; returns the new list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskList' }
+        '404': { description: NOT_FOUND }
+        '409':
+          description: STALE_VIEW
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
